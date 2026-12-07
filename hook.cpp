@@ -1,5 +1,7 @@
 #include <windows.h>
 #include "compatibility.h"
+#include "native_ink.h"
+static bool nativeInk=false; static NativeInkConfig nativeConfig;
 #include <commctrl.h>
 #include <algorithm>
 #include <cmath>
@@ -30,6 +32,7 @@ static constexpr UINT_PTR subclassId=0x484942;
 // boundaries; an UPDATE cannot replace a missing WM_POINTERDOWN/UP.
 static DWORD ownerThread{};
 static void MergeSample(POINTER_PEN_INFO& info){
+ if(nativeInk){if(info.pointerInfo.pointerType==PT_PEN && (info.penMask&PEN_MASK_PRESSURE)){UINT raw=info.pressure;info.pressure=nativeConfig.map(raw);static thread_local unsigned counter=0;if((++counter%120)==1){wchar_t b[128]{};swprintf_s(b,L"HuionInkBridge Ink raw=%u corrected=%u\n",raw,info.pressure);OutputDebugStringW(b);}}return;}
  BOOL sampleTip{}; float pressure{};
  if(GetCurrentThreadId()!=ownerThread || !BridgeSample(&sampleTip,&pressure))return;
  auto& flags=info.pointerInfo.pointerFlags;
@@ -52,11 +55,11 @@ static BOOL WINAPI ReadPen(UINT32 id, POINTER_PEN_INFO* info){
 }
 static BOOL WINAPI ReadHistory(UINT32 id, UINT32* count, POINTER_PEN_INFO* info){
  if(!originalHistory || !originalHistory(id,count,info))return FALSE;
- if(count && *count && info)MergeSample(info[0]);
+ if(count && *count && info){if(nativeInk){for(UINT32 i=0;i<*count;++i)MergeSample(info[i]);}else MergeSample(info[0]);}
  return TRUE;
 }
 static LRESULT CALLBACK WindowProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR){
- BridgeMessage(m,w,l);
+ if(!nativeInk)BridgeMessage(m,w,l);
  return DefSubclassProc(h,m,w,l);
 }
 // Must be called on the target window thread, with a verified writable
@@ -66,7 +69,7 @@ extern "C" __declspec(dllexport) BOOL BridgeAttach(HWND h,void** target){
  auto expected=reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetPointerPenInfo"));
  MEMORY_BASIC_INFORMATION mbi{};
  if(!expected||!VirtualQuery(target,&mbi,sizeof(mbi))||mbi.State!=MEM_COMMIT||mbi.Protect!=PAGE_READWRITE||reinterpret_cast<ULONG_PTR>(target)%sizeof(void*)||*target!=expected)return FALSE;
- if(!BridgeStart(h))return FALSE;
+ if(!nativeInk&&!BridgeStart(h))return FALSE;
  if(!SetWindowSubclass(h,WindowProc,subclassId,0)){BridgeStop();return FALSE;}
  ownerThread=GetCurrentThreadId();
  original=reinterpret_cast<PenFn>(expected);
@@ -157,19 +160,20 @@ static BOOL AttachObservedTable(HWND h){
 extern "C" __declspec(dllexport) LRESULT CALLBACK BridgeBootstrap(int code,WPARAM w,LPARAM l){
  if(code>=0 && l){
   auto m=reinterpret_cast<CWPSTRUCT*>(l);
-  if(m->message==RegisterWindowMessageW(L"HuionInkBridge.v06.Attach")){
+  if(m->message==RegisterWindowMessageW(L"HuionInkBridge.v06.Attach") || m->message==RegisterWindowMessageW(L"HuionInkBridge.v102.NativeAttach")){
    if(!slot && !CompatibleModules()){OutputDebugStringW(L"HuionInkBridge: incompatible module hashes; attach blocked\n");return CallNextHookEx(nullptr,code,w,l);}
    // Keep module resident until process exit, including outstanding callbacks.
    HMODULE self{};
    if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
       reinterpret_cast<LPCWSTR>(&BridgeBootstrap),&self)){
+    if(!slot){nativeInk=m->message==RegisterWindowMessageW(L"HuionInkBridge.v102.NativeAttach");nativeConfig=LoadNativeInk(ConfigPath(self));}
     BOOL ok=slot?TRUE:AttachObservedTable(m->hwnd);
     if(!ok)ok=BridgeAttachUnity(m->hwnd);
     if(ok)ResetAutoFrame();
-    if(ok)OutputDebugStringW(AttachFloatPressure()?L"HuionInkBridge: float pressure enabled\n":L"HuionInkBridge: float pressure unavailable\n");
-    if(ok)OutputDebugStringW(AttachStylusContact()?L"HuionInkBridge: stylus contact enabled\n":L"HuionInkBridge: stylus contact unavailable\n");
-    if(ok)OutputDebugStringW(AttachCalcPressure()?L"HuionInkBridge: calculated pressure override enabled\n":L"HuionInkBridge: calculated pressure override inactive\n");
-    if(ok)OutputDebugStringW(AttachTipDown()?L"HuionInkBridge: tip state enabled\n":L"HuionInkBridge: tip state unavailable\n");
+    if(ok&&!nativeInk)OutputDebugStringW(AttachFloatPressure()?L"HuionInkBridge: float pressure enabled\n":L"HuionInkBridge: float pressure unavailable\n");
+    if(ok&&!nativeInk)OutputDebugStringW(AttachStylusContact()?L"HuionInkBridge: stylus contact enabled\n":L"HuionInkBridge: stylus contact unavailable\n");
+    if(ok&&!nativeInk)OutputDebugStringW(AttachCalcPressure()?L"HuionInkBridge: calculated pressure override enabled\n":L"HuionInkBridge: calculated pressure override inactive\n");
+    if(ok&&!nativeInk)OutputDebugStringW(AttachTipDown()?L"HuionInkBridge: tip state enabled\n":L"HuionInkBridge: tip state unavailable\n");
     OutputDebugStringW(ok?L"HuionInkBridge: attached\n":L"HuionInkBridge: attach failed (table or WinTab unavailable)\n");
    }
   }else if(m->message==RegisterWindowMessageW(L"HuionInkBridge.v06.Detach")){
